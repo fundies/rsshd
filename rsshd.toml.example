@@ -1,0 +1,45 @@
+# Example configuration for rsshd (default location: C:\ProgramData\rsshd\rsshd.toml)
+
+listen_addr = "0.0.0.0:22"
+
+# Reuses existing Windows OpenSSH host keys so clients see the same fingerprint.
+host_key_paths = [
+    "C:\\ProgramData\\ssh\\ssh_host_ed25519_key",
+    "C:\\ProgramData\\ssh\\ssh_host_ecdsa_key",
+    "C:\\ProgramData\\ssh\\ssh_host_rsa_key",
+]
+
+administrators_authorized_keys = "C:\\ProgramData\\ssh\\administrators_authorized_keys"
+default_shell = "C:\\Windows\\System32\\cmd.exe"
+sftp_server = "C:\\Program Files\\OpenSSH\\sftp-server.exe"
+log_dir = "C:\\ProgramData\\rsshd\\logs"
+state_dir = "C:\\ProgramData\\rsshd"
+
+# Windows SIDs unconditionally denied login (checked pre-LSA and post-logon against token groups).
+# S-1-5-32-546 = BUILTIN\Guests
+deny_sids = [
+    "S-1-5-32-546",
+]
+
+# Usernames rejected before contacting LSA (prevents scanner/inventory noise from touching AD).
+deny_users = [
+    "guest",
+]
+
+# Optional allowlist of group/user SIDs. Empty = allow all valid non-denied Windows/AD users.
+allow_groups = []
+
+# Pre-AD lockout protection: stay well below domain LockoutBadCount (commonly 5).
+max_password_failures_per_window = 2
+lockout_window_secs = 1800
+max_password_attempts_per_conn = 1
+
+# Connection rate / concurrency caps.
+max_unauth_connections = 32
+max_connections_per_ip = 16
+
+# Allow SSH local port forwarding (direct-tcpip / ssh -L).
+allow_port_forwarding = true
+
+# Optional legal login banner shown before authentication.
+# banner = "Authorized access only.\r\n"

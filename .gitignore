@@ -1,0 +1,13 @@
+/target
+Cargo.lock
+*.profraw
+*.profdata
+*.lcov
+lcov.info
+coverage/
+*.log
+*.exe
+*.pdb
+.DS_Store
+__pycache__/
+*.pyc
