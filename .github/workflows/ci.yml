@@ -1,0 +1,153 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: Format & Clippy (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+  coverage-linux:
+    name: Unit Tests & Coverage (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - name: Run tests & enforce >=90% line coverage on core library
+        run: |
+          cargo llvm-cov --all-targets --lcov --output-path lcov-linux.info
+          cargo llvm-cov report --ignore-filename-regex 'main\.rs' --fail-under-lines 90 | tee coverage-linux.txt
+          {
+            echo "### Rust Line Coverage (Linux Core)"
+            echo '```'
+            cat coverage-linux.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage-linux
+          path: |
+            lcov-linux.info
+            coverage-linux.txt
+
+  coverage-windows:
+    name: Unit Tests & Coverage (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - name: Run Windows unit/integration tests with coverage
+        shell: pwsh
+        run: |
+          cargo llvm-cov --all-targets --lcov --output-path lcov-windows.info
+          cargo llvm-cov report | Tee-Object -FilePath coverage-windows.txt
+          "### Rust Coverage (Windows)" | Add-Content $env:GITHUB_STEP_SUMMARY
+          '```' | Add-Content $env:GITHUB_STEP_SUMMARY
+          Get-Content coverage-windows.txt | Add-Content $env:GITHUB_STEP_SUMMARY
+          '```' | Add-Content $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage-windows
+          path: |
+            lcov-windows.info
+            coverage-windows.txt
+
+  build-windows:
+    name: Build Release (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: rsshd-windows-x86_64-msvc
+          - os: windows-latest
+            target: aarch64-pc-windows-msvc
+            artifact: rsshd-windows-aarch64-msvc
+          - os: ubuntu-latest
+            target: aarch64-pc-windows-gnullvm
+            artifact: rsshd-windows-aarch64-gnullvm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Install llvm-mingw (Linux ARM64 cross-compile)
+        if: matrix.target == 'aarch64-pc-windows-gnullvm'
+        run: |
+          URL=$(curl -sS https://api.github.com/repos/mstorsjo/llvm-mingw/releases/latest \
+            | python3 -c "import sys,json; d=json.load(sys.stdin); print([a['browser_download_url'] for a in d['assets'] if 'ucrt-ubuntu' in a['name'] and a['name'].endswith('x86_64.tar.xz')][0])")
+          curl -sSL "$URL" -o /tmp/llvm-mingw.tar.xz
+          mkdir -p /tmp/llvm-mingw
+          tar -xJf /tmp/llvm-mingw.tar.xz --strip-components=1 -C /tmp/llvm-mingw
+          echo "/tmp/llvm-mingw/bin" >> "$GITHUB_PATH"
+          echo "CC_aarch64_pc_windows_gnullvm=aarch64-w64-mingw32-clang" >> "$GITHUB_ENV"
+          echo "AR_aarch64_pc_windows_gnullvm=llvm-ar" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_LINKER=aarch64-w64-mingw32-clang" >> "$GITHUB_ENV"
+      - name: Build release binary
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Record SHA-256
+        shell: bash
+        run: |
+          cd target/${{ matrix.target }}/release
+          sha256sum rsshd.exe | tee SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            target/${{ matrix.target }}/release/rsshd.exe
+            target/${{ matrix.target }}/release/SHA256SUMS.txt
+
+  ab-parity-openssh:
+    name: A/B Parity vs Official Windows OpenSSH
+    runs-on: windows-latest
+    needs: [lint]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build rsshd.exe (release)
+        run: cargo build --release
+      - name: Run side-by-side A/B parity suite (Windows OpenSSH vs rsshd)
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File tests/run_windows_ab_parity.ps1 -RsshdExe target\release\rsshd.exe
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ab-parity-report
+          path: |
+            ab-parity-report.md
+            ab-parity-report.json
