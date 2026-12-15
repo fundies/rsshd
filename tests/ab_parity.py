@@ -75,9 +75,10 @@ def run_ssh(
     stdin_bytes: bytes | None = None,
     timeout: int = 25,
 ) -> tuple[int, str, str, int]:
-    cmd = ["ssh"] + base_ssh_args(port, identity)
+    cmd = ["ssh"]
     if extra_args:
         cmd.extend(extra_args)
+    cmd.extend(base_ssh_args(port, identity))
     cmd.append(f"{user}@{host}")
     if remote_cmd is not None:
         cmd.append(remote_cmd)

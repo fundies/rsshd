@@ -13,6 +13,8 @@ Start-Transcript -Path "ab-setup.log" -Force | Out-Null
 
 $svcA = 'sshd'
 $svcB = 'rsshd'
+$sshData = 'C:\ProgramData\ssh'
+$rsshdData = 'C:\ProgramData\rsshd'
 
 function Invoke-Native([string[]]$Argv, [switch]$AllowFailure) {
     $json = ConvertTo-Json -Compress -InputObject $Argv
@@ -39,6 +41,36 @@ function Remove-TempService([string]$Name) {
         }
         Start-Sleep -Milliseconds 500
     }
+}
+
+function Dump-Diagnostics {
+    Write-Host "================ DIAGNOSTICS ================"
+    Get-Service -Name $svcA, $svcB -ErrorAction SilentlyContinue | Format-Table Name, Status, StartType | Out-Host
+    & sc.exe qc $svcA 2>&1 | Out-Host
+    & sc.exe queryex $svcA 2>&1 | Out-Host
+    & sc.exe qc $svcB 2>&1 | Out-Host
+    & sc.exe queryex $svcB 2>&1 | Out-Host
+
+    foreach ($logFile in @("$sshData\logs\sshd.log", "$rsshdData\logs\rsshd.log")) {
+        Write-Host "== $logFile =="
+        if (Test-Path $logFile) {
+            Get-Content $logFile -Tail 100 -ErrorAction SilentlyContinue | Out-Host
+        } else {
+            Write-Host "(missing)"
+        }
+    }
+
+    foreach ($evLog in @('OpenSSH/Operational', 'OpenSSH/Admin', 'System')) {
+        Write-Host "== EventLog: $evLog (last 10) =="
+        try {
+            Get-WinEvent -LogName $evLog -MaxEvents 10 -ErrorAction Stop |
+                Select-Object TimeCreated, Id, ProviderName, Message |
+                Format-List | Out-Host
+        } catch {
+            Write-Host "(unavailable: $($_.Exception.Message))"
+        }
+    }
+    Write-Host "============================================="
 }
 
 function Wait-Port([int]$Port, [int]$TimeoutSec = 15) {
@@ -91,7 +123,6 @@ try {
     Invoke-Native -AllowFailure @($sshdExe, '-V')
 
     # 2. Prepare shared host keys & administrators_authorized_keys in C:\ProgramData\ssh
-    $sshData = 'C:\ProgramData\ssh'
     New-Item -ItemType Directory -Force -Path "$sshData\logs" | Out-Null
 
     foreach ($pair in @(
@@ -104,22 +135,22 @@ try {
         & icacls $pair.File /inheritance:r /grant:r 'NT AUTHORITY\SYSTEM:(F)' 'BUILTIN\Administrators:(F)' | Out-Null
     }
 
-    # Generate unencrypted test client ed25519 keypair
+    # Generate unencrypted test client ed25519 keypair with strict Windows ACLs
     $clientKey = "$env:TEMP\rsshd_ab_id_ed25519"
     Remove-Item -Force -ErrorAction SilentlyContinue $clientKey, "$clientKey.pub"
     Invoke-Native @($keygenExe, '-q', '-t', 'ed25519', '-N', '', '-f', $clientKey)
+    & icacls $clientKey /inheritance:r /grant:r "$($env:USERNAME):(F)" 'NT AUTHORITY\SYSTEM:(F)' | Out-Null
 
     $adminAuthKeys = "$sshData\administrators_authorized_keys"
     Copy-Item -Force "$clientKey.pub" $adminAuthKeys
     & icacls $adminAuthKeys /inheritance:r /grant:r 'NT AUTHORITY\SYSTEM:(F)' 'BUILTIN\Administrators:(F)' | Out-Null
 
-    # 3. Write OpenSSH reference config (Server A)
-    $opensshCfg = "$sshData\sshd_config_ab"
+    # 3. Write OpenSSH reference config at the default C:\ProgramData\ssh\sshd_config path
+    $opensshCfg = "$sshData\sshd_config"
     $sftpCfgLine = if ($sftpExe -match '\s') { "`"$sftpExe`"" } else { $sftpExe }
     @"
 Port $OpenSshPort
 ListenAddress 127.0.0.1
-PidFile $sshData\sshd_ab.pid
 HostKey $sshData\ssh_host_ed25519_key
 HostKey $sshData\ssh_host_ecdsa_key
 HostKey $sshData\ssh_host_rsa_key
@@ -132,11 +163,11 @@ LogLevel VERBOSE
 Match Group administrators
     AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys
 "@ | Set-Content -Encoding ASCII -Path $opensshCfg
+    & icacls $opensshCfg /inheritance:r /grant:r 'NT AUTHORITY\SYSTEM:(F)' 'BUILTIN\Administrators:(F)' | Out-Null
 
     Invoke-Native @($sshdExe, '-t', '-f', $opensshCfg)
 
     # 4. Write rsshd config (Server B)
-    $rsshdData = 'C:\ProgramData\rsshd'
     New-Item -ItemType Directory -Force -Path "$rsshdData\logs" | Out-Null
     $rsshdCfg = "$rsshdData\rsshd.toml"
     $sftpEsc = $sftpExe.Replace('\', '\\')
@@ -166,11 +197,20 @@ allow_port_forwarding = true
     Invoke-Native @($rsshdAbs, '--check-config', '--config', $rsshdCfg)
 
     # 5. Start both servers as LocalSystem services (required for Windows S4U logon)
-    Remove-TempService $svcA
-    Remove-TempService $svcB
-
-    New-Service -Name $svcA -BinaryPathName "`"$sshdExe`" -f `"$opensshCfg`"" -StartupType Manual | Out-Null
+    $existingSshd = Get-Service -Name $svcA -ErrorAction SilentlyContinue
+    if ($existingSshd) {
+        Write-Host "== Reusing preinstalled Windows sshd service (status=$($existingSshd.Status))"
+        Stop-Service -Name $svcA -Force -ErrorAction SilentlyContinue
+        Set-Service -Name $svcA -StartupType Manual
+        & sc.exe config $svcA binPath= $sshdExe obj= LocalSystem | Out-Host
+    } else {
+        Write-Host "== Registering Windows sshd service ($sshdExe)"
+        New-Service -Name $svcA -BinaryPathName $sshdExe -StartupType Manual | Out-Null
+    }
+    & sc.exe sidtype $svcA unrestricted | Out-Host
     Start-Service -Name $svcA
+
+    Remove-TempService $svcB
     New-Service -Name $svcB -BinaryPathName "`"$rsshdAbs`" --config `"$rsshdCfg`"" -StartupType Manual | Out-Null
     Start-Service -Name $svcB
 
@@ -197,14 +237,15 @@ allow_port_forwarding = true
     }
 
     if ($rc -ne 0) {
-        Write-Host "== OpenSSH sshd.log (tail) =="
-        Get-Content "$sshData\logs\sshd.log" -Tail 80 -ErrorAction SilentlyContinue | Out-Host
-        Write-Host "== rsshd.log (tail) =="
-        Get-Content "$rsshdData\logs\rsshd.log" -Tail 80 -ErrorAction SilentlyContinue | Out-Host
+        Dump-Diagnostics
         exit $rc
     }
+} catch {
+    Write-Host "== EXCEPTION: $($_.Exception.Message)"
+    Dump-Diagnostics
+    throw
 } finally {
-    Remove-TempService $svcA
+    Stop-Service -Name $svcA -Force -ErrorAction SilentlyContinue
     Remove-TempService $svcB
     Stop-Transcript -ErrorAction SilentlyContinue | Out-Null
 }
