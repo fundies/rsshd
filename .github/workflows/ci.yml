@@ -111,8 +111,11 @@ jobs:
           key: ${{ matrix.target }}
       - name: Install llvm-mingw (Linux ARM64 cross-compile)
         if: matrix.target == 'aarch64-pc-windows-gnullvm'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          URL=$(curl -sS https://api.github.com/repos/mstorsjo/llvm-mingw/releases/latest \
+          URL=$(curl -sSfL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/mstorsjo/llvm-mingw/releases/latest \
             | python3 -c "import sys,json; d=json.load(sys.stdin); print([a['browser_download_url'] for a in d['assets'] if 'ucrt-ubuntu' in a['name'] and a['name'].endswith('x86_64.tar.xz')][0])")
           curl -sSL "$URL" -o /tmp/llvm-mingw.tar.xz
           mkdir -p /tmp/llvm-mingw
