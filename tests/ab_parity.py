@@ -165,7 +165,10 @@ def test_exec_exit_code(cfg: argparse.Namespace) -> ParityCase:
 
 
 def test_exec_stderr_separation(cfg: argparse.Namespace) -> ParityCase:
-    cmd = 'cmd /c "echo OUT_ONLY_TOKEN && echo ERR_ONLY_TOKEN 1>&2"'
+    cmd = (
+        "powershell -NoProfile -NonInteractive -Command "
+        "\"[Console]::Out.WriteLine('OUT_ONLY_TOKEN'); [Console]::Error.WriteLine('ERR_ONLY_TOKEN')\""
+    )
 
     def run_side(port: int) -> SideResult:
         rc, out, err, ms = run_ssh(cfg.host, port, cfg.user, cfg.identity, cmd)
@@ -313,7 +316,8 @@ def test_sftp_scp_roundtrip(cfg: argparse.Namespace) -> ParityCase:
                 scp_base.extend(["-i", cfg.identity])
 
             up = subprocess.run(
-                scp_base + [str(src), f"{cfg.user}@{cfg.host}:{remote_name}"],
+                scp_base + [src.name, f"{cfg.user}@{cfg.host}:{remote_name}"],
+                cwd=td,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 timeout=30,
@@ -327,7 +331,8 @@ def test_sftp_scp_roundtrip(cfg: argparse.Namespace) -> ParityCase:
                 )
 
             dn = subprocess.run(
-                scp_base + [f"{cfg.user}@{cfg.host}:{remote_name}", str(dst)],
+                scp_base + [f"{cfg.user}@{cfg.host}:{remote_name}", dst.name],
+                cwd=td,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 timeout=30,

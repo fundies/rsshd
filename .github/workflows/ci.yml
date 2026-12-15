@@ -151,3 +151,4 @@ jobs:
           path: |
             ab-parity-report.md
             ab-parity-report.json
+            ab-setup.log
