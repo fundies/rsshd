@@ -134,16 +134,16 @@ jobs:
   ab-parity-openssh:
     name: A/B Parity vs Official Windows OpenSSH
     runs-on: windows-latest
-    needs: [lint]
+    needs: [lint, build-windows]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Build rsshd.exe (release)
-        run: cargo build --release
+      - uses: actions/download-artifact@v4
+        with:
+          name: rsshd-windows-x86_64-msvc
+          path: bin
       - name: Run side-by-side A/B parity suite (Windows OpenSSH vs rsshd)
         shell: pwsh
-        run: pwsh -NoProfile -ExecutionPolicy Bypass -File tests/run_windows_ab_parity.ps1 -RsshdExe target\release\rsshd.exe
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File tests/run_windows_ab_parity.ps1 -RsshdExe bin\rsshd.exe
       - uses: actions/upload-artifact@v4
         if: always()
         with:

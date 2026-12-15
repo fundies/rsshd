@@ -14,10 +14,31 @@ Start-Transcript -Path "ab-setup.log" -Force | Out-Null
 $svcA = 'sshd'
 $svcB = 'rsshd'
 
+function Invoke-Native([string[]]$Argv, [switch]$AllowFailure) {
+    $json = ConvertTo-Json -Compress -InputObject $Argv
+    $code = @"
+import json, subprocess, sys
+argv = json.loads(sys.argv[1])
+p = subprocess.run(argv)
+sys.exit(p.returncode)
+"@
+    python -c $code $json
+    if (-not $AllowFailure -and $LASTEXITCODE -ne 0) {
+        throw "Command failed (rc=$LASTEXITCODE): $($Argv -join ' ')"
+    }
+}
+
 function Remove-TempService([string]$Name) {
-    cmd /c "sc stop $Name >NUL 2>&1"
-    Start-Sleep -Milliseconds 500
-    cmd /c "sc delete $Name >NUL 2>&1"
+    if (Get-Service -Name $Name -ErrorAction SilentlyContinue) {
+        Stop-Service -Name $Name -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 300
+        if (Get-Command Remove-Service -ErrorAction SilentlyContinue) {
+            Remove-Service -Name $Name -ErrorAction SilentlyContinue
+        } else {
+            & sc.exe delete $Name | Out-Null
+        }
+        Start-Sleep -Milliseconds 500
+    }
 }
 
 function Wait-Port([int]$Port, [int]$TimeoutSec = 15) {
@@ -60,10 +81,14 @@ try {
         $nested = Get-ChildItem $refDir -Directory | Select-Object -First 1
         $opensshDir = if ($nested -and (Test-Path "$($nested.FullName)\sshd.exe")) { $nested.FullName } else { $refDir }
     }
-    $sshdExe = "$opensshDir\sshd.exe"
-    $sftpExe = "$opensshDir\sftp-server.exe"
+    $sshdExe   = "$opensshDir\sshd.exe"
+    $sftpExe   = "$opensshDir\sftp-server.exe"
+    $keygenExe = if (Test-Path "$opensshDir\ssh-keygen.exe") { "$opensshDir\ssh-keygen.exe" } else { 'ssh-keygen.exe' }
+
+    # Ensure Windows OpenSSH client tools (ssh, scp, ssh-keyscan) are first on PATH
+    $env:PATH = "$opensshDir;C:\Windows\System32\OpenSSH;$env:PATH"
     Write-Host "== Official OpenSSH reference: $sshdExe"
-    cmd /c "`"$sshdExe`" -V 2>&1"
+    Invoke-Native -AllowFailure @($sshdExe, '-V')
 
     # 2. Prepare shared host keys & administrators_authorized_keys in C:\ProgramData\ssh
     $sshData = 'C:\ProgramData\ssh'
@@ -75,22 +100,18 @@ try {
         @{ Type = 'rsa';     File = "$sshData\ssh_host_rsa_key" }
     )) {
         Remove-Item -Force -ErrorAction SilentlyContinue $pair.File, "$($pair.File).pub"
-        cmd /c "ssh-keygen -q -t $($pair.Type) -N `"`" -f `"$($pair.File)`""
-        if ($LASTEXITCODE -ne 0) { throw "ssh-keygen failed for $($pair.Type)" }
-        icacls $pair.File /inheritance:r /grant:r 'NT AUTHORITY\SYSTEM:(F)' 'BUILTIN\Administrators:(F)' | Out-Null
+        Invoke-Native @($keygenExe, '-q', '-t', $pair.Type, '-N', '', '-f', $pair.File)
+        & icacls $pair.File /inheritance:r /grant:r 'NT AUTHORITY\SYSTEM:(F)' 'BUILTIN\Administrators:(F)' | Out-Null
     }
 
     # Generate unencrypted test client ed25519 keypair
     $clientKey = "$env:TEMP\rsshd_ab_id_ed25519"
     Remove-Item -Force -ErrorAction SilentlyContinue $clientKey, "$clientKey.pub"
-    cmd /c "ssh-keygen -q -t ed25519 -N `"`" -f `"$clientKey`""
-    if ($LASTEXITCODE -ne 0) { throw "client ssh-keygen failed" }
-    cmd /c "ssh-keygen -y -P `"`" -f `"$clientKey`" >NUL"
-    if ($LASTEXITCODE -ne 0) { throw "client key passphrase verification failed" }
+    Invoke-Native @($keygenExe, '-q', '-t', 'ed25519', '-N', '', '-f', $clientKey)
 
     $adminAuthKeys = "$sshData\administrators_authorized_keys"
     Copy-Item -Force "$clientKey.pub" $adminAuthKeys
-    icacls $adminAuthKeys /inheritance:r /grant:r 'NT AUTHORITY\SYSTEM:(F)' 'BUILTIN\Administrators:(F)' | Out-Null
+    & icacls $adminAuthKeys /inheritance:r /grant:r 'NT AUTHORITY\SYSTEM:(F)' 'BUILTIN\Administrators:(F)' | Out-Null
 
     # 3. Write OpenSSH reference config (Server A)
     $opensshCfg = "$sshData\sshd_config_ab"
@@ -98,6 +119,7 @@ try {
     @"
 Port $OpenSshPort
 ListenAddress 127.0.0.1
+PidFile $sshData\sshd_ab.pid
 HostKey $sshData\ssh_host_ed25519_key
 HostKey $sshData\ssh_host_ecdsa_key
 HostKey $sshData\ssh_host_rsa_key
@@ -111,8 +133,7 @@ Match Group administrators
     AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys
 "@ | Set-Content -Encoding ASCII -Path $opensshCfg
 
-    cmd /c "`"$sshdExe`" -t -f `"$opensshCfg`" 2>&1"
-    if ($LASTEXITCODE -ne 0) { throw "OpenSSH sshd -t failed" }
+    Invoke-Native @($sshdExe, '-t', '-f', $opensshCfg)
 
     # 4. Write rsshd config (Server B)
     $rsshdData = 'C:\ProgramData\rsshd'
@@ -142,17 +163,16 @@ max_connections_per_ip = 32
 allow_port_forwarding = true
 "@ | Set-Content -Encoding ASCII -Path $rsshdCfg
 
-    cmd /c "`"$rsshdAbs`" --check-config --config `"$rsshdCfg`" 2>&1"
-    if ($LASTEXITCODE -ne 0) { throw "rsshd --check-config failed" }
+    Invoke-Native @($rsshdAbs, '--check-config', '--config', $rsshdCfg)
 
     # 5. Start both servers as LocalSystem services (required for Windows S4U logon)
     Remove-TempService $svcA
     Remove-TempService $svcB
 
-    sc.exe create $svcA binPath= "`"$sshdExe`" -f `"$opensshCfg`"" start= demand | Out-Host
-    sc.exe start $svcA | Out-Host
-    sc.exe create $svcB binPath= "`"$rsshdAbs`" --config `"$rsshdCfg`"" start= demand | Out-Host
-    sc.exe start $svcB | Out-Host
+    New-Service -Name $svcA -BinaryPathName "`"$sshdExe`" -f `"$opensshCfg`"" -StartupType Manual | Out-Null
+    Start-Service -Name $svcA
+    New-Service -Name $svcB -BinaryPathName "`"$rsshdAbs`" --config `"$rsshdCfg`"" -StartupType Manual | Out-Null
+    Start-Service -Name $svcB
 
     Wait-Port $OpenSshPort
     Wait-Port $RsshdPort
