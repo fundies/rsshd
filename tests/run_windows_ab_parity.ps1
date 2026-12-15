@@ -15,6 +15,8 @@ $svcA = 'sshd'
 $svcB = 'rsshd'
 $sshData = 'C:\ProgramData\ssh'
 $rsshdData = 'C:\ProgramData\rsshd'
+$opensshCfg = "$sshData\sshd_config"
+$sshdExe = $null
 
 function Invoke-Native([string[]]$Argv, [switch]$AllowFailure) {
     $json = ConvertTo-Json -Compress -InputObject $Argv
@@ -50,6 +52,23 @@ function Dump-Diagnostics {
     & sc.exe queryex $svcA 2>&1 | Out-Host
     & sc.exe qc $svcB 2>&1 | Out-Host
     & sc.exe queryex $svcB 2>&1 | Out-Host
+
+    if ($sshdExe -and (Test-Path $opensshCfg)) {
+        Write-Host "== Direct sshd.exe -d -d -e probe (3s timeout) =="
+        $probeCode = @"
+import subprocess, sys
+try:
+    p = subprocess.run([sys.argv[1], '-d', '-d', '-e', '-f', sys.argv[2]],
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=3)
+    print(f'EXIT={p.returncode}')
+    print(p.stdout.decode('utf-8', 'replace'))
+except subprocess.TimeoutExpired as exc:
+    print('TIMEOUT (sshd stayed alive listening!)')
+    if exc.stdout:
+        print(exc.stdout.decode('utf-8', 'replace'))
+"@
+        python -c $probeCode $sshdExe $opensshCfg | Out-Host
+    }
 
     foreach ($logFile in @("$sshData\logs\sshd.log", "$rsshdData\logs\rsshd.log")) {
         Write-Host "== $logFile =="
@@ -122,6 +141,14 @@ try {
     Write-Host "== Official OpenSSH reference: $sshdExe"
     Invoke-Native -AllowFailure @($sshdExe, '-V')
 
+    # Inspect baseline sshd service configuration before modifying anything
+    $existingSshd = Get-Service -Name $svcA -ErrorAction SilentlyContinue
+    if ($existingSshd) {
+        Write-Host "== Baseline sshd service (status=$($existingSshd.Status)):"
+        & sc.exe qc $svcA 2>&1 | Out-Host
+        Stop-Service -Name $svcA -Force -ErrorAction SilentlyContinue
+    }
+
     # 2. Prepare shared host keys & administrators_authorized_keys in C:\ProgramData\ssh
     New-Item -ItemType Directory -Force -Path "$sshData\logs" | Out-Null
 
@@ -146,7 +173,7 @@ try {
     & icacls $adminAuthKeys /inheritance:r /grant:r 'NT AUTHORITY\SYSTEM:(F)' 'BUILTIN\Administrators:(F)' | Out-Null
 
     # 3. Write OpenSSH reference config at the default C:\ProgramData\ssh\sshd_config path
-    $opensshCfg = "$sshData\sshd_config"
+    # Keep default SyslogFacility (Windows Event Log OpenSSH/Operational) so startup errors are logged.
     $sftpCfgLine = if ($sftpExe -match '\s') { "`"$sftpExe`"" } else { $sftpExe }
     @"
 Port $OpenSshPort
@@ -158,12 +185,10 @@ PubkeyAuthentication yes
 AuthorizedKeysFile .ssh/authorized_keys
 Subsystem sftp $sftpCfgLine
 AllowTcpForwarding yes
-SyslogFacility LOCAL0
 LogLevel VERBOSE
 Match Group administrators
     AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys
 "@ | Set-Content -Encoding ASCII -Path $opensshCfg
-    & icacls $opensshCfg /inheritance:r /grant:r 'NT AUTHORITY\SYSTEM:(F)' 'BUILTIN\Administrators:(F)' | Out-Null
 
     Invoke-Native @($sshdExe, '-t', '-f', $opensshCfg)
 
@@ -196,18 +221,12 @@ allow_port_forwarding = true
 
     Invoke-Native @($rsshdAbs, '--check-config', '--config', $rsshdCfg)
 
-    # 5. Start both servers as LocalSystem services (required for Windows S4U logon)
-    $existingSshd = Get-Service -Name $svcA -ErrorAction SilentlyContinue
-    if ($existingSshd) {
-        Write-Host "== Reusing preinstalled Windows sshd service (status=$($existingSshd.Status))"
-        Stop-Service -Name $svcA -Force -ErrorAction SilentlyContinue
-        Set-Service -Name $svcA -StartupType Manual
-        & sc.exe config $svcA binPath= $sshdExe obj= LocalSystem | Out-Host
-    } else {
+    # 5. Start both servers as Windows services (required for Windows S4U logon)
+    if (-not $existingSshd) {
         Write-Host "== Registering Windows sshd service ($sshdExe)"
         New-Service -Name $svcA -BinaryPathName $sshdExe -StartupType Manual | Out-Null
+        & sc.exe sidtype $svcA unrestricted | Out-Host
     }
-    & sc.exe sidtype $svcA unrestricted | Out-Host
     Start-Service -Name $svcA
 
     Remove-TempService $svcB
