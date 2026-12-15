@@ -3,8 +3,12 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -152,3 +156,31 @@ jobs:
             ab-parity-report.md
             ab-parity-report.json
             ab-setup.log
+
+  release:
+    name: Publish GitHub Release (${{ github.ref_name }})
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [lint, coverage-linux, coverage-windows, build-windows, ab-parity-openssh]
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist-raw
+      - name: Stage release assets & SHA-256 manifest
+        run: |
+          mkdir -p release-assets
+          TAG="${GITHUB_REF_NAME}"
+          cp dist-raw/rsshd-windows-x86_64-msvc/rsshd.exe "release-assets/rsshd-${TAG}-windows-x86_64-msvc.exe"
+          cp dist-raw/rsshd-windows-aarch64-msvc/rsshd.exe "release-assets/rsshd-${TAG}-windows-aarch64-msvc.exe"
+          cp dist-raw/rsshd-windows-aarch64-gnullvm/rsshd.exe "release-assets/rsshd-${TAG}-windows-aarch64-gnullvm.exe"
+          (cd release-assets && sha256sum rsshd-*.exe > SHA256SUMS.txt)
+          cat release-assets/SHA256SUMS.txt
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" release-assets/* \
+            --title "rsshd ${GITHUB_REF_NAME}" \
+            --generate-notes
