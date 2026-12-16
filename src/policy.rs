@@ -148,6 +148,20 @@ pub fn authorized_keys_file_contains(path: &Path, target: &PublicKey) -> bool {
     }
 }
 
+/// Match Windows OpenSSH's central administrator key policy after token resolution.
+pub fn account_key_allowed(
+    cfg: &AppConfig,
+    administrator: bool,
+    profile: &Path,
+    key: &PublicKey,
+) -> bool {
+    if administrator {
+        authorized_keys_file_contains(Path::new(&cfg.administrators_authorized_keys), key)
+    } else {
+        authorized_keys_file_contains(&profile.join(".ssh").join("authorized_keys"), key)
+    }
+}
+
 pub fn allowed_env_name(name: &str) -> bool {
     matches!(name, "TERM" | "LANG" | "COLORTERM" | "EDITOR" | "VISUAL")
         || name.starts_with("LC_")
@@ -384,7 +398,11 @@ pub fn load_host_keys(cfg: &AppConfig) -> Result<Vec<PrivateKey>> {
 
 pub fn build_russh_config(cfg: &AppConfig) -> Result<Arc<RusshConfig>> {
     let keys = load_host_keys(cfg)?;
-    let methods = MethodSet::from(&[MethodKind::PublicKey, MethodKind::Password][..]);
+    let methods = if cfg.max_password_attempts_per_conn == 0 {
+        MethodSet::from(&[MethodKind::PublicKey][..])
+    } else {
+        MethodSet::from(&[MethodKind::PublicKey, MethodKind::Password][..])
+    };
     let rcfg = RusshConfig {
         server_id: SshId::Standard(Cow::Borrowed(concat!(
             "SSH-2.0-rsshd_",
@@ -539,6 +557,47 @@ mod tests {
     }
 
     #[test]
+    fn central_and_profile_key_authority_are_disjoint() {
+        let dir = tempdir().unwrap();
+        let profile = dir.path();
+        let admin = PrivateKey::from(russh::keys::ssh_key::private::Ed25519Keypair::from_seed(
+            &[0x41; 32],
+        ));
+        let local = PrivateKey::from(russh::keys::ssh_key::private::Ed25519Keypair::from_seed(
+            &[0x42; 32],
+        ));
+        let central = profile.join("administrators_authorized_keys");
+        fs::create_dir(profile.join(".ssh")).unwrap();
+        fs::write(&central, admin.public_key().to_openssh().unwrap()).unwrap();
+        fs::write(
+            profile.join(".ssh/authorized_keys"),
+            local.public_key().to_openssh().unwrap(),
+        )
+        .unwrap();
+        let cfg = AppConfig {
+            administrators_authorized_keys: central.to_string_lossy().into(),
+            ..Default::default()
+        };
+        for is_admin in [true, false] {
+            assert_eq!(
+                account_key_allowed(&cfg, is_admin, profile, admin.public_key()),
+                is_admin
+            );
+            assert_eq!(
+                account_key_allowed(&cfg, is_admin, profile, local.public_key()),
+                !is_admin
+            );
+        }
+        fs::remove_file(central).unwrap();
+        assert!(!account_key_allowed(
+            &cfg,
+            true,
+            profile,
+            local.public_key()
+        ));
+    }
+
+    #[test]
     fn exec_cmdline_preserves_quotes_for_cmd_and_powershell() {
         let (app, cmd) = build_exec_cmdline(
             r"C:\Windows\System32\cmd.exe",
@@ -646,6 +705,11 @@ mod tests {
         let rcfg = build_russh_config(&cfg).unwrap();
         assert_eq!(rcfg.keys.len(), 1);
         assert!(rcfg.nodelay);
+        assert!(rcfg.methods.contains(&MethodKind::Password));
+        cfg.max_password_attempts_per_conn = 0;
+        let key_only = build_russh_config(&cfg).unwrap();
+        assert!(key_only.methods.contains(&MethodKind::PublicKey));
+        assert!(!key_only.methods.contains(&MethodKind::Password));
 
         cfg.host_key_paths = vec![dir.path().join("missing_key").to_string_lossy().into()];
         assert!(build_russh_config(&cfg).is_err());

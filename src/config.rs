@@ -62,9 +62,6 @@ impl AppConfig {
     pub const DEFAULT_PATH: &'static str = r"C:\ProgramData\rsshd\rsshd.toml";
 
     pub fn load(path: &Path) -> Result<Self> {
-        if !path.exists() {
-            return Ok(Self::default());
-        }
         let raw = fs::read_to_string(path)
             .with_context(|| format!("reading config {}", path.display()))?;
         let cfg: AppConfig = toml::from_str(&raw)
@@ -109,10 +106,9 @@ mod tests {
     }
 
     #[test]
-    fn missing_file_returns_default() {
+    fn missing_file_refuses_startup() {
         let dir = tempdir().unwrap();
-        let cfg = AppConfig::load(&dir.path().join("nonexistent.toml")).unwrap();
-        assert_eq!(cfg, AppConfig::default());
+        assert!(AppConfig::load(&dir.path().join("nonexistent.toml")).is_err());
     }
 
     #[test]

@@ -680,18 +680,8 @@ pub fn authenticate_publickey(
     let token = s4u_logon_token(&acct)?;
     let user = AuthenticatedUser::from_token(token, &acct, cfg)?;
 
-    let authorized = if user.is_admin {
-        authorized_keys_file_contains(Path::new(&cfg.administrators_authorized_keys), verified_key)
-            || authorized_keys_file_contains(
-                &user.profile_dir.join(".ssh").join("authorized_keys"),
-                verified_key,
-            )
-    } else {
-        authorized_keys_file_contains(
-            &user.profile_dir.join(".ssh").join("authorized_keys"),
-            verified_key,
-        )
-    };
+    let authorized =
+        crate::policy::account_key_allowed(cfg, user.is_admin, &user.profile_dir, verified_key);
 
     if !authorized {
         return Err(anyhow!(
