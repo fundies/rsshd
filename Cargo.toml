@@ -1,6 +1,6 @@
 [package]
 name = "rsshd"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Native Rust SSH server for Windows (x86_64 & ARM64) with AD/S4U auth, ConPTY, SFTP, and pre-AD lockout protection"
 license = "MIT OR Apache-2.0"
