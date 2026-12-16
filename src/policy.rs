@@ -13,6 +13,7 @@ use russh::{MethodKind, MethodSet, SshId};
 
 use crate::config::AppConfig;
 use crate::{log_info, log_warn};
+use serde::{Deserialize, Serialize};
 
 pub const BUILTIN_ADMIN_SID: &str = "S-1-5-32-544";
 
@@ -172,6 +173,85 @@ pub fn normalize_pty_size(cols: u32, rows: u32) -> (i16, i16) {
         c.clamp(1, i16::MAX as u32) as i16,
         r.clamp(1, i16::MAX as u32) as i16,
     )
+}
+
+/// Raw inherited pipe handle values passed from the SYSTEM daemon to the
+/// user-token `--pty-helper` child process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PtyHelperHandles {
+    pub in_r: usize,
+    pub out_w: usize,
+    pub ctrl_r: usize,
+}
+
+/// Startup specification written as a single JSON line from the daemon to the
+/// user-token `--pty-helper` process over its inherited control pipe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PtyHelperInit {
+    pub app: String,
+    pub cmdline: String,
+    pub cols: u32,
+    pub rows: u32,
+}
+
+/// Control messages sent from the daemon to the running `--pty-helper` process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum PtyHelperCtrl {
+    Resize { cols: u32, rows: u32 },
+}
+
+/// Formats the command line for launching `rsshd.exe --pty-helper <in_r> <out_w> <ctrl_r>`.
+pub fn format_pty_helper_cmdline(exe_path: &str, handles: PtyHelperHandles) -> String {
+    format!(
+        "\"{exe_path}\" --pty-helper {} {} {}",
+        handles.in_r, handles.out_w, handles.ctrl_r
+    )
+}
+
+/// Parses `--pty-helper <in_r> <out_w> <ctrl_r>` CLI arguments if present.
+pub fn parse_pty_helper_args(args: &[String]) -> Option<PtyHelperHandles> {
+    if args.len() == 4 && args[0] == "--pty-helper" {
+        let in_r = args[1].parse::<usize>().ok()?;
+        let out_w = args[2].parse::<usize>().ok()?;
+        let ctrl_r = args[3].parse::<usize>().ok()?;
+        if in_r == 0 || out_w == 0 || ctrl_r == 0 {
+            return None;
+        }
+        return Some(PtyHelperHandles {
+            in_r,
+            out_w,
+            ctrl_r,
+        });
+    }
+    None
+}
+
+/// Encodes a `PtyHelperInit` message as a newline-terminated JSON byte vector.
+pub fn encode_pty_init(init: &PtyHelperInit) -> Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec(init)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+/// Decodes a newline-terminated JSON `PtyHelperInit` line.
+pub fn decode_pty_init(line: &[u8]) -> Result<PtyHelperInit> {
+    let trimmed = std::str::from_utf8(line)?.trim();
+    Ok(serde_json::from_str(trimmed)?)
+}
+
+/// Encodes a PTY resize control message as a newline-terminated JSON byte vector.
+pub fn encode_pty_resize(cols: u32, rows: u32) -> Vec<u8> {
+    let msg = PtyHelperCtrl::Resize { cols, rows };
+    let mut bytes = serde_json::to_vec(&msg).unwrap_or_default();
+    bytes.push(b'\n');
+    bytes
+}
+
+/// Decodes a newline-terminated JSON `PtyHelperCtrl` control message.
+pub fn decode_pty_ctrl(line: &[u8]) -> Result<PtyHelperCtrl> {
+    let trimmed = std::str::from_utf8(line)?.trim();
+    Ok(serde_json::from_str(trimmed)?)
 }
 
 /// Merges base environment pairs with SSH overrides, ensures `openssh_dir` is in `PATH`,
@@ -569,5 +649,68 @@ mod tests {
 
         cfg.host_key_paths = vec![dir.path().join("missing_key").to_string_lossy().into()];
         assert!(build_russh_config(&cfg).is_err());
+    }
+
+    #[test]
+    fn pty_helper_args_and_protocol_roundtrip() {
+        let handles = PtyHelperHandles {
+            in_r: 120,
+            out_w: 124,
+            ctrl_r: 128,
+        };
+        let cmdline = format_pty_helper_cmdline(r"C:\Program Files\rsshd\rsshd.exe", handles);
+        assert_eq!(
+            cmdline,
+            r#""C:\Program Files\rsshd\rsshd.exe" --pty-helper 120 124 128"#
+        );
+
+        let args: Vec<String> = vec![
+            "--pty-helper".into(),
+            "120".into(),
+            "124".into(),
+            "128".into(),
+        ];
+        assert_eq!(parse_pty_helper_args(&args), Some(handles));
+        assert_eq!(parse_pty_helper_args(&["--console".into()]), None);
+        assert_eq!(
+            parse_pty_helper_args(&[
+                "--pty-helper".into(),
+                "0".into(),
+                "124".into(),
+                "128".into(),
+            ]),
+            None
+        );
+        assert_eq!(
+            parse_pty_helper_args(&[
+                "--pty-helper".into(),
+                "bad".into(),
+                "124".into(),
+                "128".into(),
+            ]),
+            None
+        );
+
+        let init = PtyHelperInit {
+            app: r"C:\Windows\System32\cmd.exe".into(),
+            cmdline: r#""C:\Windows\System32\cmd.exe""#.into(),
+            cols: 120,
+            rows: 36,
+        };
+        let raw_init = encode_pty_init(&init).unwrap();
+        assert!(raw_init.ends_with(b"\n"));
+        assert_eq!(decode_pty_init(&raw_init).unwrap(), init);
+        assert!(decode_pty_init(b"not-json\n").is_err());
+
+        let raw_resize = encode_pty_resize(132, 43);
+        assert!(raw_resize.ends_with(b"\n"));
+        assert_eq!(
+            decode_pty_ctrl(&raw_resize).unwrap(),
+            PtyHelperCtrl::Resize {
+                cols: 132,
+                rows: 43,
+            }
+        );
+        assert!(decode_pty_ctrl(b"{}\n").is_err());
     }
 }

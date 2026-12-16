@@ -178,6 +178,7 @@ impl SshSessionHandler {
             format!("{} {} {} {}", self.peer.ip(), self.peer.port(), lip, lport),
         ));
         if let Some(p) = pty {
+            env.push(("SSH_TTY".to_string(), "windows-pty".to_string()));
             if !p.term.is_empty() {
                 env.push(("TERM".to_string(), p.term.clone()));
             }

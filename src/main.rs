@@ -2,10 +2,13 @@ use std::path::PathBuf;
 
 use rsshd::config::AppConfig;
 use rsshd::log;
-use rsshd::policy::build_russh_config;
+use rsshd::policy::{build_russh_config, parse_pty_helper_args};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(handles) = parse_pty_helper_args(&args) {
+        std::process::exit(run_pty_helper_platform(handles));
+    }
     let mut console = false;
     let mut check_config = false;
     let mut show_version = false;
@@ -59,6 +62,17 @@ fn main() {
     }
 
     run_platform(console, config_path);
+}
+
+#[cfg(windows)]
+fn run_pty_helper_platform(handles: rsshd::policy::PtyHelperHandles) -> i32 {
+    rsshd::win_proc::run_pty_helper(handles)
+}
+
+#[cfg(not(windows))]
+fn run_pty_helper_platform(_handles: rsshd::policy::PtyHelperHandles) -> i32 {
+    eprintln!("--pty-helper is only supported on Windows.");
+    2
 }
 
 #[cfg(windows)]
